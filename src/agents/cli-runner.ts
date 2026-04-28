@@ -2,6 +2,11 @@ import type { ReplyPayload } from "../auto-reply/reply-payload.js";
 import { SILENT_REPLY_TOKEN } from "../auto-reply/tokens.js";
 import { formatErrorMessage } from "../infra/errors.js";
 import { getGlobalHookRunner } from "../plugins/hook-runner-global.js";
+import {
+  buildCliResumeReplayPrompt,
+  emitCliReplayDiagnostic,
+  hashDiagnosticValue,
+} from "./cli-runner/replay-builder.js";
 import { loadCliSessionHistoryMessages } from "./cli-runner/session-history.js";
 import type { PreparedCliRunContext, RunCliAgentParams } from "./cli-runner/types.js";
 import { FailoverError, isFailoverError, resolveFailoverStatus } from "./failover-error.js";
@@ -189,8 +194,11 @@ export async function runPreparedCliAgent(
     throw error;
   };
 
-  const executeCliAttempt = async (cliSessionIdToUse?: string) => {
-    const output = await executePreparedCliRun(context, cliSessionIdToUse);
+  const executeCliAttempt = async (
+    cliSessionIdToUse?: string,
+    attemptContext: PreparedCliRunContext = context,
+  ) => {
+    const output = await executePreparedCliRun(attemptContext, cliSessionIdToUse);
     const assistantText = output.text.trim();
     const assistantTexts = assistantText ? [assistantText] : [];
     const lastAssistant =
@@ -323,13 +331,79 @@ export async function runPreparedCliAgent(
         const retryableSessionId = context.reusableCliSession.sessionId ?? params.cliSessionId;
         // Check if this is a session expired error and we have a session to clear
         if (err.reason === "session_expired" && retryableSessionId && params.sessionKey) {
-          // Clear the expired session ID from the session entry
-          // This requires access to the session store, which we don't have here
-          // We'll need to modify the caller to handle this case
+          emitCliReplayDiagnostic("cli_resume_failed", {
+            sessionKeyHash: hashDiagnosticValue(params.sessionKey),
+            sessionIdHash: hashDiagnosticValue(params.sessionId),
+            expiredCliSessionHash: hashDiagnosticValue(retryableSessionId),
+            agentId: params.agentId,
+            provider: params.provider,
+            model: context.modelId,
+            reason: err.reason,
+          });
 
-          // For now, retry without the session ID to create a new session
           try {
-            const { output, lastAssistant } = await executeCliAttempt(undefined);
+            const replay = await buildCliResumeReplayPrompt({
+              sessionId: params.sessionId,
+              sessionKey: params.sessionKey,
+              agentId: params.agentId,
+              sessionFile: params.sessionFile,
+              config: params.config,
+              currentPrompt: params.prompt,
+              provider: params.provider,
+              model: context.modelId,
+              sourceCliSessionId: retryableSessionId,
+            });
+
+            if (!replay.ok) {
+              emitCliReplayDiagnostic("cli_replay_blocked", {
+                sessionKeyHash: hashDiagnosticValue(params.sessionKey),
+                sessionIdHash: hashDiagnosticValue(params.sessionId),
+                expiredCliSessionHash: hashDiagnosticValue(retryableSessionId),
+                agentId: params.agentId,
+                provider: params.provider,
+                model: context.modelId,
+                reason: replay.reason,
+                transcriptCandidateCount: replay.transcriptCandidateCount,
+                transcriptPathHash: replay.transcriptPathHash,
+              });
+              throw new FailoverError(
+                "Claude CLI resume failed and OpenClaw could not safely replay the session transcript.",
+                {
+                  reason: "session_expired",
+                  provider: params.provider,
+                  model: context.modelId,
+                  status: resolveFailoverStatus("session_expired"),
+                },
+              );
+            }
+
+            emitCliReplayDiagnostic("cli_replay_used", {
+              sessionKeyHash: hashDiagnosticValue(params.sessionKey),
+              sessionIdHash: hashDiagnosticValue(params.sessionId),
+              expiredCliSessionHash: hashDiagnosticValue(retryableSessionId),
+              agentId: params.agentId,
+              provider: params.provider,
+              model: context.modelId,
+              messages: replay.messageCount,
+              droppedMessages: replay.droppedMessageCount,
+              droppedCurrentPromptDuplicate: replay.droppedCurrentPromptDuplicate,
+              truncatedToolResults: replay.truncatedToolResultCount,
+              estimatedTokens: replay.estimatedTokens,
+              transcriptPathHash: replay.transcriptPathHash,
+            });
+
+            const replayContext: PreparedCliRunContext = {
+              ...context,
+              params: {
+                ...params,
+                prompt: replay.prompt,
+                cliSessionId: undefined,
+                cliSessionBinding: undefined,
+              },
+              reusableCliSession: {},
+            };
+
+            const { output, lastAssistant } = await executeCliAttempt(undefined, replayContext);
             const effectiveCliSessionId = output.sessionId;
             runAgentHarnessAgentEndHook({
               event: {
